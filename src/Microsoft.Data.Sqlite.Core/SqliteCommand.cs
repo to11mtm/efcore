@@ -23,13 +23,22 @@ namespace Microsoft.Data.Sqlite;
 /// <seealso href="https://docs.microsoft.com/dotnet/standard/data/sqlite/batching">Batching</seealso>
 /// <seealso href="https://docs.microsoft.com/dotnet/standard/data/sqlite/database-errors">Database Errors</seealso>
 /// <seealso href="https://docs.microsoft.com/dotnet/standard/data/sqlite/async">Async Limitations</seealso>
-public class SqliteCommand : DbCommand
+public class SqliteCommand : DbCommand, System.Data.Common.Proto.ISpanCommandText
 {
     private SqliteParameterCollection? _parameters;
 
     private readonly List<(sqlite3_stmt Statement, int ParamCount)> _preparedStatements = new(1);
     private SqliteConnection? _connection;
-    private string _commandText = string.Empty;
+
+    // PROTOTYPE: the command text lives in up to two forms.
+    //  - _commandText: the string form. Null when the text was set via SetCommandText(span) and nobody has read
+    //    CommandText since; the getter builds it lazily from the UTF-8 buffer.
+    //  - _utf8Sql/_utf8Length: the NUL-terminated UTF-8 form sqlite3_prepare_v2 consumes, rented from ArrayPool and
+    //    owned by this command. Null when only the string form exists and it hasn't been encoded yet.
+    // At least one of the two is always set.
+    private string? _commandText = string.Empty;
+    private byte[]? _utf8Sql;
+    private int _utf8Length; // byte count excluding the NUL terminator
     private bool _prepared;
     private int? _commandTimeout;
 
@@ -91,7 +100,7 @@ public class SqliteCommand : DbCommand
     [AllowNull]
     public override string CommandText
     {
-        get => _commandText;
+        get => _commandText ??= Encoding.UTF8.GetString(_utf8Sql!, 0, _utf8Length);
         set
         {
             if (DataReader != null)
@@ -99,11 +108,93 @@ public class SqliteCommand : DbCommand
                 throw new InvalidOperationException(Resources.SetRequiresNoOpenReader(nameof(CommandText)));
             }
 
-            if (value != _commandText)
+            value ??= string.Empty;
+            if (_commandText != null ? value != _commandText : !Utf8Equals(value))
             {
                 DisposePreparedStatements();
-                _commandText = value ?? string.Empty;
+                ReleaseUtf8();
+                _commandText = value;
             }
+        }
+    }
+
+    /// <summary>
+    ///     PROTOTYPE of the proposed <c>DbCommand.SetCommandText(ReadOnlySpan&lt;char&gt;)</c>. Encodes the text straight
+    ///     into a pooled UTF-8 buffer owned by the command; no <see cref="string" /> is created unless
+    ///     <see cref="CommandText" /> is read later. The caller may reuse <paramref name="commandText" /> as soon as this
+    ///     returns (copy semantics). Setting text equal to the current text keeps the prepared statements, as the
+    ///     <see cref="CommandText" /> setter does.
+    /// </summary>
+    public void SetCommandText(ReadOnlySpan<char> commandText)
+    {
+        if (DataReader != null)
+        {
+            throw new InvalidOperationException(Resources.SetRequiresNoOpenReader(nameof(CommandText)));
+        }
+
+        if (_commandText != null && commandText.SequenceEqual(_commandText))
+        {
+            return;
+        }
+
+        var byteCount = Encoding.UTF8.GetByteCount(commandText);
+        var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(byteCount + 1);
+        Encoding.UTF8.GetBytes(commandText, buffer);
+        buffer[byteCount] = 0;
+
+        if (_commandText == null
+            && _utf8Sql != null
+            && _utf8Length == byteCount
+            && buffer.AsSpan(0, byteCount).SequenceEqual(_utf8Sql.AsSpan(0, _utf8Length)))
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+            return;
+        }
+
+        DisposePreparedStatements();
+        ReleaseUtf8();
+        _utf8Sql = buffer;
+        _utf8Length = byteCount;
+        _commandText = null;
+    }
+
+    private bool Utf8Equals(string value)
+    {
+        // Only reached when the text is held as UTF-8 alone. Compare without allocating: encode in chunks and
+        // compare against the stored bytes.
+        var stored = _utf8Sql.AsSpan(0, _utf8Length);
+        if (Encoding.UTF8.GetByteCount(value) != stored.Length)
+        {
+            return false;
+        }
+
+        Span<byte> chunk = stackalloc byte[1024];
+        var encoder = Encoding.UTF8.GetEncoder();
+        var chars = value.AsSpan();
+        var offset = 0;
+        while (!chars.IsEmpty)
+        {
+            // flush only on the last piece, so a surrogate pair split across chunks is encoded correctly
+            encoder.Convert(chars, chunk, flush: chars.Length <= chunk.Length / 3, out var charsUsed, out var bytesUsed, out _);
+            if (!chunk[..bytesUsed].SequenceEqual(stored.Slice(offset, bytesUsed)))
+            {
+                return false;
+            }
+
+            chars = chars[charsUsed..];
+            offset += bytesUsed;
+        }
+
+        return true;
+    }
+
+    private void ReleaseUtf8()
+    {
+        if (_utf8Sql != null)
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(_utf8Sql);
+            _utf8Sql = null;
+            _utf8Length = 0;
         }
     }
 
@@ -220,6 +311,13 @@ public class SqliteCommand : DbCommand
         if (disposing)
         {
             _connection?.RemoveCommand(this);
+
+            // PROTOTYPE: hand the pooled UTF-8 buffer back, keeping the string form readable after dispose.
+            if (_utf8Sql != null)
+            {
+                _commandText ??= Encoding.UTF8.GetString(_utf8Sql, 0, _utf8Length);
+                ReleaseUtf8();
+            }
         }
 
         base.Dispose(disposing);
@@ -465,9 +563,35 @@ public class SqliteCommand : DbCommand
     {
         DisposePreparedStatements(disposing: false);
 
-        var byteCount = Encoding.UTF8.GetByteCount(_commandText);
-        var sql = new byte[byteCount + 1];
-        Encoding.UTF8.GetBytes(_commandText, 0, _commandText.Length, sql, 0);
+        byte[] sql;
+        int byteCount;
+        if (_utf8Sql != null)
+        {
+            // Set via SetCommandText(span), or encoded by an earlier prepare: already UTF-8 and NUL-terminated.
+            sql = _utf8Sql;
+            byteCount = _utf8Length;
+        }
+        else if (System.Data.Common.Proto.ProtoSwitches.SqlitePooledUtf8)
+        {
+            // PROTOTYPE (no new API needed): rent the UTF-8 copy and keep it on the command until the text changes,
+            // instead of allocating a new byte[] on every prepare.
+            byteCount = Encoding.UTF8.GetByteCount(_commandText!);
+            sql = System.Buffers.ArrayPool<byte>.Shared.Rent(byteCount + 1);
+            Encoding.UTF8.GetBytes(_commandText!, 0, _commandText!.Length, sql, 0);
+            sql[byteCount] = 0;
+            _utf8Sql = sql;
+            _utf8Length = byteCount;
+        }
+        else
+        {
+            // Original behavior.
+            byteCount = Encoding.UTF8.GetByteCount(_commandText!);
+            sql = new byte[byteCount + 1];
+            Encoding.UTF8.GetBytes(_commandText!, 0, _commandText!.Length, sql, 0);
+        }
+
+        // A rented buffer can be longer than the text, so work against the exact length (text + NUL).
+        var totalLength = byteCount + 1;
 
         var totalElapsedTime = TimeSpan.Zero;
         int rc;
@@ -478,7 +602,7 @@ public class SqliteCommand : DbCommand
             var timer = SharedStopwatch.StartNew();
 
             ReadOnlySpan<byte> tail;
-            while (IsBusy(rc = sqlite3_prepare_v2(_connection!.Handle, sql.AsSpan(start), out stmt, out tail)))
+            while (IsBusy(rc = sqlite3_prepare_v2(_connection!.Handle, sql.AsSpan(start, totalLength - start), out stmt, out tail)))
             {
                 if (CommandTimeout != 0
                     && (totalElapsedTime + timer.Elapsed).TotalMilliseconds >= CommandTimeout * 1000L)
@@ -490,7 +614,7 @@ public class SqliteCommand : DbCommand
             }
 
             totalElapsedTime += timer.Elapsed;
-            start = sql.Length - tail.Length;
+            start = totalLength - tail.Length;
 
             SqliteException.ThrowExceptionForRC(rc, _connection.Handle);
 
