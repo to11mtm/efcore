@@ -47,6 +47,33 @@ public class RelationalCommand : IRelationalCommand
         Parameters = parameters;
     }
 
+    // PROTOTYPE (span CommandText): a single-use command built by RelationalCommandBuilder.BuildForSingleUse.
+    internal RelationalCommand(
+        RelationalCommandBuilderDependencies dependencies,
+        ProtoPooledCommandText commandText,
+        ProtoPooledCommandText? logCommandText,
+        IReadOnlyList<IRelationalParameter> parameters)
+    {
+        Dependencies = dependencies;
+        _pooledCommandText = commandText;
+        _pooledLogCommandText = logCommandText;
+        Parameters = parameters;
+    }
+
+    // PROTOTYPE: text is either a string or a pooled buffer (or both once a string has been asked for).
+    private string? _commandText;
+    private string? _logCommandText;
+    private ProtoPooledCommandText? _pooledCommandText;
+    private ProtoPooledCommandText? _pooledLogCommandText;
+
+    private void ReturnPooledText()
+    {
+        _pooledCommandText?.Return();
+        _pooledCommandText = null;
+        _pooledLogCommandText?.Return();
+        _pooledLogCommandText = null;
+    }
+
     /// <summary>
     ///     Relational provider-specific dependencies for this service.
     /// </summary>
@@ -55,12 +82,20 @@ public class RelationalCommand : IRelationalCommand
     /// <summary>
     ///     Gets the command text to be executed.
     /// </summary>
-    public virtual string CommandText { get; private set; }
+    public virtual string CommandText
+    {
+        get => _commandText ??= _pooledCommandText?.ToString() ?? string.Empty;
+        private set => _commandText = value;
+    }
 
     /// <summary>
     ///     Gets the command text to be logged.
     /// </summary>
-    public virtual string LogCommandText { get; private set; }
+    public virtual string LogCommandText
+    {
+        get => _logCommandText ??= _pooledLogCommandText?.ToString() ?? CommandText;
+        private set => _logCommandText = value;
+    }
 
     /// <summary>
     ///     Gets the parameters for the command.
@@ -832,7 +867,17 @@ public class RelationalCommand : IRelationalCommand
             command = connection.DbConnection.CreateCommand();
         }
 
-        command.CommandText = CommandText;
+        // PROTOTYPE: pass pooled text to the provider as a span (copy semantics), so no string is created.
+        if (_commandText is null
+            && _pooledCommandText is not null
+            && command is System.Data.Common.Proto.ISpanCommandText spanCommand)
+        {
+            spanCommand.SetCommandText(_pooledCommandText.Span);
+        }
+        else
+        {
+            command.CommandText = CommandText;
+        }
 
         if (connection.CurrentTransaction != null)
         {
@@ -905,8 +950,27 @@ public class RelationalCommand : IRelationalCommand
     /// <param name="commandTemplate">A template command from which the command text and parameters will be copied.</param>
     public virtual void PopulateFrom(IRelationalCommandTemplate commandTemplate)
     {
-        CommandText = commandTemplate.CommandText;
-        LogCommandText = commandTemplate.LogCommandText;
+        // PROTOTYPE: this rented command is being reused, so its previous pooled text (if any) goes back to the pool.
+        ReturnPooledText();
+        _commandText = null;
+        _logCommandText = null;
+
+        // A single-use template hands its pooled buffers over instead of turning them into strings. It isn't
+        // cached, so nothing else will read it.
+        if (commandTemplate is RelationalCommand { _pooledCommandText: not null, _commandText: null } single)
+        {
+            _pooledCommandText = single._pooledCommandText;
+            _pooledLogCommandText = single._pooledLogCommandText;
+            _logCommandText = single._logCommandText;
+            single._pooledCommandText = null;
+            single._pooledLogCommandText = null;
+        }
+        else
+        {
+            CommandText = commandTemplate.CommandText;
+            LogCommandText = commandTemplate.LogCommandText;
+        }
+
         Parameters = commandTemplate.Parameters;
     }
 }

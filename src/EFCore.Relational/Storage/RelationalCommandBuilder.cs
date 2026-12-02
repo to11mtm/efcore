@@ -43,6 +43,23 @@ public class RelationalCommandBuilder : IRelationalCommandBuilder
     }
 
     /// <summary>
+    ///     PROTOTYPE (span CommandText): like <see cref="Build" />, for a command that is executed once and not cached.
+    ///     With PROTO_EF_SPAN=1 the command text (and the redacted log text, if any) go into pooled buffers instead of
+    ///     strings; the command passes the text to the provider as a span and builds strings only if something reads them.
+    /// </summary>
+    public virtual IRelationalCommand BuildForSingleUse()
+    {
+        if (!System.Data.Common.Proto.ProtoSwitches.EfSpanCommandText)
+        {
+            return Build();
+        }
+
+        var commandText = ProtoPooledCommandText.From(_commandTextBuilder);
+        var logCommandText = _logCommandTextBuilder is null ? null : ProtoPooledCommandText.From(_logCommandTextBuilder);
+        return new RelationalCommand(Dependencies, commandText, logCommandText, Parameters);
+    }
+
+    /// <summary>
     ///     Gets the command text.
     /// </summary>
     public override string ToString()

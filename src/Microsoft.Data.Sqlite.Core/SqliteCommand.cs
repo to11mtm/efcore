@@ -312,10 +312,13 @@ public class SqliteCommand : DbCommand, System.Data.Common.Proto.ISpanCommandTex
         {
             _connection?.RemoveCommand(this);
 
-            // PROTOTYPE: hand the pooled UTF-8 buffer back, keeping the string form readable after dispose.
+            // PROTOTYPE: hand the pooled UTF-8 buffer back without building a string first. Text that was set via
+            // SetCommandText(span) and never read isn't readable after Dispose (CommandText returns ""): materializing
+            // it here would allocate the very string the span API avoids, on every query for callers that dispose
+            // their command per execution (EF Core, Dapper). String-set text is unaffected.
             if (_utf8Sql != null)
             {
-                _commandText ??= Encoding.UTF8.GetString(_utf8Sql, 0, _utf8Length);
+                _commandText ??= string.Empty;
                 ReleaseUtf8();
             }
         }

@@ -72,7 +72,10 @@ public class RelationalCommandCache : IPrintableExpression
                 {
                     var queryExpression = _relationalParameterBasedSqlProcessor.Process(
                         _queryExpression, parameters, out var canCache);
-                    relationalCommandTemplate = _querySqlGeneratorFactory.Create().GetCommand(queryExpression);
+                    // PROTOTYPE (span CommandText): SQL that won't be cached is built for a single use (pooled text).
+                    relationalCommandTemplate = canCache
+                        ? _querySqlGeneratorFactory.Create().GetCommand(queryExpression)
+                        : _querySqlGeneratorFactory.Create().GetCommandForSingleUse(queryExpression);
 
                     if (canCache)
                     {

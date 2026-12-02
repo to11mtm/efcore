@@ -56,6 +56,20 @@ public class QuerySqlGenerator : SqlExpressionVisitor
     }
 
     /// <summary>
+    ///     PROTOTYPE (span CommandText): like <see cref="GetCommand" />, for a command that won't be cached.
+    /// </summary>
+    public virtual IRelationalCommand GetCommandForSingleUse(Expression queryExpression)
+    {
+        _relationalCommandBuilder = _relationalCommandBuilderFactory.Create();
+
+        GenerateRootCommand(queryExpression);
+
+        return _relationalCommandBuilder is RelationalCommandBuilder builder
+            ? builder.BuildForSingleUse()
+            : _relationalCommandBuilder.Build();
+    }
+
+    /// <summary>
     ///     Generates the command for the given top-level query expression. This allows providers to intercept if an expression
     ///     requires different processing when it is at top-level.
     /// </summary>
